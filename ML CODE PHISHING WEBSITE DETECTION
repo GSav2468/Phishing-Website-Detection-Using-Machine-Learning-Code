@@ -1,3 +1,131 @@
+from pathlib import Path
+from time import perf_counter
+import hashlib
+import importlib.metadata
+import json
+import os
+import platform
+import warnings
+
+import numpy as np
+import pandas as pd
+from scipy.io import arff
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from sklearn.base import clone
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.exceptions import ConvergenceWarning
+from sklearn.feature_selection import SelectFromModel
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (accuracy_score, precision_score, recall_score, f1_score,
+                             roc_auc_score, confusion_matrix, ConfusionMatrixDisplay)
+from sklearn.model_selection import (train_test_split, StratifiedKFold,
+                                     GroupShuffleSplit, cross_val_score)
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import SVC
+from sklearn.tree import DecisionTreeClassifier
+
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT / "results"
+SEED = 42
+REPEATS = 3
+
+
+def save_csv(filename, rows):
+    pd.DataFrame(rows).to_csv(OUT / filename, index=False)
+
+
+def build_model(name, feature_count):
+    models = {
+        "Logistic Regression": LogisticRegression(C=1, max_iter=2000, random_state=SEED),
+        "Decision Tree": DecisionTreeClassifier(max_depth=12, random_state=SEED),
+        "SVM": SVC(C=1, kernel="rbf", gamma="scale"),
+        "Random Forest": RandomForestClassifier(n_estimators=200, random_state=SEED, n_jobs=4),
+    }
+    steps = []
+    if feature_count == 10:
+        selector = RandomForestClassifier(n_estimators=200, random_state=SEED, n_jobs=4)
+        steps.append(("select", SelectFromModel(selector, threshold=-np.inf, max_features=10)))
+    if name in ["Logistic Regression", "SVM"]:
+        steps.append(("scale", StandardScaler()))
+    steps.append(("model", models[name]))
+    return Pipeline(steps)
+
+
+def ranking_scores(model, inputs):
+    # ROC-AUC uses ranking scores rather than predicted class labels.
+    if hasattr(model, "decision_function"):
+        return model.decision_function(inputs)
+    return model.predict_proba(inputs)[:, list(model.classes_).index(1)]
+
+
+def measure(actual, predicted, ranking):
+    tn, fp, fn, tp = confusion_matrix(actual, predicted, labels=[0, 1]).ravel()
+    return {
+        "accuracy": accuracy_score(actual, predicted),
+        "precision": precision_score(actual, predicted, zero_division=0),
+        "recall": recall_score(actual, predicted, zero_division=0),
+        "f1": f1_score(actual, predicted, zero_division=0),
+        "auc": roc_auc_score(actual, ranking),
+        "tn": int(tn), "fp": int(fp), "fn": int(fn), "tp": int(tp),
+    }
+
+
+def save_confusion(actual, predicted, title, filename):
+    figure, axis = plt.subplots(figsize=(5, 4))
+    matrix = confusion_matrix(actual, predicted, labels=[0, 1])
+    display = ConfusionMatrixDisplay(matrix, display_labels=["Legitimate", "Phishing"])
+    display.plot(ax=axis, colorbar=False)
+    axis.set_title(title)
+    figure.tight_layout()
+    figure.savefig(OUT / filename, dpi=160)
+    plt.close(figure)
+
+
+def main():
+    OUT.mkdir(exist_ok=True)
+    warnings.filterwarnings("error", category=ConvergenceWarning)
+
+    # Load and check the saved website records.
+    source = ROOT / "data" / "Training Dataset.arff"
+    records, _ = arff.loadarff(source)
+    data = pd.DataFrame(records).astype(int)
+    if data.shape != (11055, 31) or data.isna().any().any():
+        raise ValueError("Unexpected dataset dimensions or missing values.")
+    if set(data["Result"].unique()) != {-1, 1}:
+        raise ValueError("Unexpected labels.")
+    X = data.drop(columns="Result")  # X contains the website features.
+    y = (data["Result"] == -1).astype(int)  # y is 1 for phishing and 0 for legitimate.
+    if not set(np.unique(X)).issubset({-1, 0, 1}):
+        raise ValueError("Unexpected encoded feature value.")
+
+    # Reserve 20% for testing, then create five validation folds from the training data.
+    train_ids, test_ids = train_test_split(
+        np.arange(len(data)), test_size=0.2, stratify=y, random_state=SEED)
+    assert not set(train_ids).intersection(test_ids)
+    X_train, X_test = X.iloc[train_ids], X.iloc[test_ids]
+    y_train, y_test = y.iloc[train_ids], y.iloc[test_ids]
+    split = pd.DataFrame({"row_id": np.arange(len(data)), "partition": "training"})
+    split.loc[test_ids, "partition"] = "test"
+    save_csv("primary_split.csv", split)
+    folds = list(StratifiedKFold(5, shuffle=True, random_state=SEED).split(X_train, y_train))
+    validation_rows = []
+    for number, (_, valid_ids) in enumerate(folds, start=1):
+        for row_id in train_ids[valid_ids]:
+            validation_rows.append({"fold": number, "row_id": int(row_id)})
+    save_csv("validation_folds.csv", validation_rows)
+
+    # Compare four models using 30 features and then 10 selected features.
+    results, fold_scores, timings, selected_features = [], [], [], []
+    predictions = pd.DataFrame({"row_id": test_ids, "actual": y_test.to_numpy()})
+    for count in [30, 10]:
+        for name in ["Logistic Regression", "Decision Tree", "SVM", "Random Forest"]:
+            print(f"Evaluating {name}, {count} features", flush=True)
+            model = build_model(name, count)
+            validation = cross_val_score(model, X_train, y_train, cv=folds,
                                          scoring="f1", n_jobs=1, error_score="raise")
             for number, score in enumerate(validation, start=1):
                 fold_scores.append(dict(model=name, features=count, fold=number, f1=score))
