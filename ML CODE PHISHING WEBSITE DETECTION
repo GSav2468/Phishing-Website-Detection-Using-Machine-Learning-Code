@@ -1,0 +1,108 @@
+                                         scoring="f1", n_jobs=1, error_score="raise")
+            for number, score in enumerate(validation, start=1):
+                fold_scores.append(dict(model=name, features=count, fold=number, f1=score))
+            previous_predictions = None
+            for repeat in range(1, REPEATS + 1):
+                fitted = clone(model)
+                start = perf_counter()
+                fitted.fit(X_train, y_train)
+                fit_time = perf_counter() - start
+                start = perf_counter()
+                predicted = fitted.predict(X_test)
+                predict_time = perf_counter() - start
+                if previous_predictions is not None:
+                    assert np.array_equal(predicted, previous_predictions)
+                previous_predictions = predicted
+                timings.append(dict(model=name, features=count, repeat=repeat,
+                                    fit_seconds=fit_time, predict_seconds=predict_time,
+                                    prediction_records=len(test_ids)))
+            ranking = ranking_scores(fitted, X_test)
+            result = dict(model=name, features=count, cv_f1_mean=float(validation.mean()),
+                          cv_f1_sd=float(validation.std(ddof=1)))
+            result.update(measure(y_test, predicted, ranking))
+            results.append(result)
+            key = name.replace(" ", "_") + "_" + str(count)
+            predictions[key] = predicted
+            predictions[key + "_score"] = ranking
+            if count == 10:
+                selector = fitted.named_steps["select"]
+                chosen = selector.get_support()
+                importance = selector.estimator_.feature_importances_
+                assert sum(chosen) == 10
+                for feature, keep, value in zip(X.columns, chosen, importance):
+                    if keep:
+                        selected_features.append(dict(model=name, feature=feature,
+                                                      importance=float(value)))
+            save_confusion(y_test, predicted, f"{name}: {count} features",
+                           key + "_confusion.png")
+
+    # Save the model comparison, predictions, selected features and timings.
+    results = pd.DataFrame(results)
+    timings = pd.DataFrame(timings)
+    save_csv("metrics.csv", results)
+    save_csv("cv_folds.csv", fold_scores)
+    save_csv("test_predictions.csv", predictions)
+    save_csv("selected_features.csv", selected_features)
+    save_csv("timing_runs.csv", timings)
+    summary = timings.groupby(["model", "features"])[["fit_seconds", "predict_seconds"]]
+    summary.agg(["mean", "std"]).to_csv(OUT / "timing_summary.csv")
+
+    # The baseline always predicts the most common training label.
+    baseline = DummyClassifier(strategy="most_frequent").fit(X_train, y_train)
+    predicted = baseline.predict(X_test)
+    save_csv("baseline.csv", [measure(y_test, predicted, ranking_scores(baseline, X_test))])
+    save_csv("baseline_predictions.csv", predictions[["row_id", "actual"]].assign(predicted=predicted))
+
+    # Check the forest again with identical feature combinations kept in the same group.
+    patterns = pd.Series(list(X.itertuples(index=False, name=None)))
+    groups, _ = pd.factorize(patterns, sort=True)
+    group_splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=SEED)
+    group_train, group_test = next(group_splitter.split(X, y, groups))
+    assert not set(groups[group_train]).intersection(groups[group_test])
+    forest = build_model("Random Forest", 30).fit(X.iloc[group_train], y.iloc[group_train])
+    predicted = forest.predict(X.iloc[group_test])
+    grouped = measure(y.iloc[group_test], predicted, ranking_scores(forest, X.iloc[group_test]))
+    grouped.update(training_rows=len(group_train), test_rows=len(group_test),
+                   test_phishing=int(y.iloc[group_test].sum()))
+    save_csv("grouped_metrics.csv", [grouped])
+    save_csv("grouped_predictions.csv", dict(row_id=group_test,
+             actual=y.iloc[group_test].to_numpy(), predicted=predicted))
+    group_rows = pd.DataFrame(dict(row_id=np.arange(len(data)), group=groups, partition="training"))
+    group_rows.loc[group_test, "partition"] = "test"
+    save_csv("grouped_split.csv", group_rows)
+
+    # Record data checks and software versions so the run can be reproduced.
+    training_records = set(data.iloc[train_ids].itertuples(index=False, name=None))
+    test_records = data.iloc[test_ids].itertuples(index=False, name=None)
+    group_labels = pd.DataFrame({"group": groups, "label": y}).groupby("group").label.nunique()
+    package_names = ["numpy", "pandas", "scipy", "scikit-learn", "matplotlib"]
+    audit = {
+        "records": len(data), "features": X.shape[1], "phishing": int(y.sum()),
+        "legitimate": int((y == 0).sum()), "training": len(train_ids), "test": len(test_ids),
+        "test_phishing": int(y_test.sum()), "test_legitimate": int((y_test == 0).sum()),
+        "duplicate_complete_rows": int(data.duplicated().sum()),
+        "unique_predictor_patterns": int(patterns.nunique()),
+        "conflicting_patterns": int(group_labels.gt(1).sum()),
+        "test_rows_matching_labelled_training": sum(row in training_records for row in test_records),
+        "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "seed": SEED, "timing_repeats": REPEATS, "python": platform.python_version(),
+        "platform": platform.platform(), "cpu": platform.processor(),
+        "machine": platform.machine(), "logical_cpu_count": os.cpu_count(),
+        "packages": {name: importlib.metadata.version(name) for name in package_names},
+    }
+    (OUT / "audit.json").write_text(json.dumps(audit, indent=2) + "\n")
+    figure, axis = plt.subplots(figsize=(8, 4.5))
+    results.pivot(index="model", columns="features", values="f1").plot.bar(ax=axis)
+    axis.set_ylim(0, 1)
+    axis.set_ylabel("Test F1 (phishing positive)")
+    axis.set_xlabel("")
+    axis.tick_params(axis="x", rotation=15)
+    figure.tight_layout()
+    figure.savefig(OUT / "f1_comparison.png", dpi=180)
+    plt.close(figure)
+    print(results.to_string(index=False))
+    print("Outputs saved in", OUT)
+
+
+if __name__ == "__main__":
+    main()
